@@ -9,9 +9,13 @@ const getHorarioAtencion = async (req: Request, res: Response) => {
    try{
         const { medico, diaSemana } = req.query as { medico?: string; diaSemana?: string };
         const filtro: Record<string, string> = {};
+        const medicoId = (req as any).medicoId as string | undefined;
 
-
-        if (medico) filtro.medico = medico;
+        if (medicoId) {
+            filtro.medico = medicoId;
+        } else if (medico) {
+            filtro.medico = medico;
+        }
         if (diaSemana) filtro.diaSemana = diaSemana;
 
         const horario = await HorarioAtencion.find(filtro)

@@ -7,6 +7,7 @@ import type { Request, Response, NextFunction } from 'express';
 import bcrypt from 'bcrypt';
 import * as jwt from 'jsonwebtoken';
 import { Usuario } from './usuario.models';
+import Medico from '../medico/medico.models';
 import { respuestaEstandar } from '../../utils/respuestaEstandar';
 import type { ICambiarPasswordDTO } from './dtos/auth.schemas';
 import { JWT_SECRET } from '../../config/env';
@@ -121,6 +122,49 @@ export const cambiarPasswordPrimerLogin = async (
         const token = firmarToken(usuario);
 
         return respuestaEstandar(res, 200, true, 'Contraseña actualizada exitosamente', { token });
+    } catch (error) {
+        next(error);
+    }
+};
+
+
+export const obtenerPerfil = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const usuarioId = (req as RequestAutenticado).usuario?.id;
+        if (!usuarioId) return respuestaEstandar(res, 401, false, 'No autorizado');
+
+        const usuario = await Usuario.findById(usuarioId).select('email user rol debeCambiarPassword activo');
+        if (!usuario || !usuario.activo) return respuestaEstandar(res, 404, false, 'Usuario no encontrado');
+
+        let nombre = usuario.user;
+        let apellido = '';
+        let especialidades: string[] = [];
+
+        if (usuario.rol === 'MEDICO') {
+            const medico = await Medico.findOne({ email: usuario.email })
+                .select('nombre apellido especialidades')
+                .populate('especialidades', 'nombre');
+            if (medico) {
+                nombre = medico.nombre;
+                apellido = medico.apellido;
+                especialidades = Array.isArray(medico.especialidades)
+                    ? medico.especialidades
+                        .map((e: any) => (e && typeof e === 'object' ? e.nombre : ''))
+                        .filter(Boolean)
+                    : [];
+            }
+        }
+
+        return respuestaEstandar(res, 200, true, 'Perfil obtenido', {
+            id: usuario._id,
+            email: usuario.email,
+            user: usuario.user,
+            rol: usuario.rol,
+            nombre,
+            apellido,
+            especialidades,
+            debeCambiarPassword: usuario.debeCambiarPassword,
+        });
     } catch (error) {
         next(error);
     }

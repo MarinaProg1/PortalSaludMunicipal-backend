@@ -81,6 +81,28 @@ const getHistorialByPaciente = async (req: Request<{ pacienteId: string }>, res:
   }
 };
 
+const getHistorialById = async (req: Request<{ id: string }>, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { historial, existe, autorizado } = await buscarHistorialAutorizado(req, id);
+
+    if (!existe || !historial) {
+      return respuestaEstandar(res, 404, false, 'Historial no encontrado');
+    }
+    if (!autorizado) {
+      return respuestaEstandar(res, 403, false, 'No tenés acceso al historial de este paciente');
+    }
+
+    const poblado = await HistorialMedico.findById(historial._id)
+      .populate('paciente', 'nombre apellido dni email telefono obraSocial')
+      .populate('ultimaActualizacionPor', 'nombre apellido');
+
+    return respuestaEstandar(res, 200, true, 'Historial encontrado', poblado);
+  } catch (error: any) {
+    return respuestaEstandar(res, 500, false, 'Error al buscar historial', error.message);
+  }
+};
+
 const createHistorialMedico = async (req: Request, res: Response) => {
   try {
     const medicoId = obtenerMedicoId(req);
@@ -232,4 +254,4 @@ const deleteHistorialMedico = async (req: Request<{ id: string }>, res: Response
   }
 };
 
-export { getHistorialMedico, getHistorialByPaciente, createHistorialMedico, updateHistorialMedico, agregarMedicacion, agregarAlergia, deleteHistorialMedico, agregarEnfermedadCronica };
+export { getHistorialMedico, getHistorialByPaciente, getHistorialById, createHistorialMedico, updateHistorialMedico, agregarMedicacion, agregarAlergia, deleteHistorialMedico, agregarEnfermedadCronica };

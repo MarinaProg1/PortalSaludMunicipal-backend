@@ -3,12 +3,12 @@ import { getHorarioAtencion, createHorarioAtencion, updateHorarioAtencion, delet
 import { HorarioAtencionSchema } from './dtos/horarioAtencion.schema';
 import { validarSchema } from '../../middlewares/validarDatos.middleware';
 import { verificarHorarioDisponible } from '../../middlewares/verificarHorarioDisponible';
-import { autenticar, permitirRoles } from '../../middlewares/autenticar.middleware';
+import { autenticar, permitirRoles, resolverMedicoAutenticado } from '../../middlewares/autenticar.middleware';
 
 const router = Router();
 
 // El paciente necesita ver agendas para sacar turno.
-router.get('/', autenticar, permitirRoles('ADMIN', 'RECEPCIONISTA', 'MEDICO', 'PACIENTE'), getHorarioAtencion);
+router.get('/', autenticar, permitirRoles('ADMIN', 'RECEPCIONISTA', 'MEDICO', 'PACIENTE'), resolverMedicoAutenticado, getHorarioAtencion);
 
 router.post('/', autenticar, permitirRoles('ADMIN', 'RECEPCIONISTA'), validarSchema(HorarioAtencionSchema), verificarHorarioDisponible, createHorarioAtencion as unknown as RequestHandler);
 
