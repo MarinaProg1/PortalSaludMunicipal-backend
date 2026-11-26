@@ -10,7 +10,7 @@ import { autenticar, permitirRoles, asignarPacienteAutenticado, resolverMedicoAu
 const router = Router();
 
 const personalYLectura = ['ADMIN', 'RECEPCIONISTA', 'MEDICO'] as const;
-const puedeAdministrarTurnos = ['ADMIN', 'RECEPCIONISTA'] as const;
+const puedeAdministrarTurnos = ['ADMIN', 'RECEPCIONISTA','MEDICO'] as const;
 const cualquierRol = ['ADMIN', 'RECEPCIONISTA', 'MEDICO', 'PACIENTE'] as const;
 
 // Rutas propias del paciente logueado (deben ir antes de /:id)

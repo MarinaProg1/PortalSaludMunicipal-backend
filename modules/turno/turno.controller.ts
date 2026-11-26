@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import type { Request, Response } from 'express';
 import { EstadoTurno } from './enum/estadoTurno.enum';
 import { Turno } from './turno.models';
@@ -13,6 +14,7 @@ import Paciente from '../paciente/paciente.models';
 import { ConsultaMedica } from '../consultamedica/consultamedica.models';
 import type { RequestAutenticado } from '../../middlewares/autenticar.middleware';
 import { obtenerMedicoId } from '../../utils/medicoScope';
+
 
 
 const DIAS_MAPA: Record<number, DiasSemana> = {
@@ -358,49 +360,76 @@ const createTurno = async (
 ) => {
   try {
     const esUrgente = req.query.urgencia === 'true';
-
-    const { fecha, paciente } = req.body; 
-
+    const { fecha, paciente, medico, hora } = req.body;
     const observaciones = (req.body.observaciones || '').trim();
 
-
-    if (!fecha || !paciente) {
-      return respuestaEstandar(res, 400, false, 'La fecha y el paciente son obligatorios para registrar un turno.');
+    if (!fecha || !paciente || !medico) {
+      return respuestaEstandar(
+        res,
+        400,
+        false,
+        'La fecha, el médico y el paciente son obligatorios para registrar un turno.'
+      );
     }
-    const turnosCanceladosCount = await Turno.countDocuments({
-      paciente,
-      estado: EstadoTurno.CANCELADO,
-      activo: false 
-    });
 
-    if (turnosCanceladosCount > 3) {
-      const ultimoTurnoCancelado = await Turno.findOne({
-        paciente,
-        estado: EstadoTurno.CANCELADO
-      }).sort({ _id: -1 });
+    // Si es urgencia y no vino hora, tomamos la hora actual (HH:mm)
+    const horaFinal = hora?.trim() || new Date().toTimeString().slice(0, 5);
 
-      if (ultimoTurnoCancelado) {
-        const fechaCancelacion = new Date(ultimoTurnoCancelado._id.getTimestamp() || ultimoTurnoCancelado.fecha);
-        const diasPenalizacion = 15;
-        const fechaFinSancion = new Date(fechaCancelacion);
-        fechaFinSancion.setDate(fechaFinSancion.getDate() + diasPenalizacion);
+    if (!esUrgente && !horaFinal) {
+      return respuestaEstandar(
+        res,
+        400,
+        false,
+        'La hora es obligatoria para turnos programados.'
+      );
+    }
 
-        const hoy = new Date();
+    // Verificamos si es un paciente registrado (ObjectId) o texto libre (urgencia)
+    const esObjectIdValido = !esUrgente && mongoose.Types.ObjectId.isValid(paciente);
+    const pacienteNormalizado = esObjectIdValido
+      ? new mongoose.Types.ObjectId(paciente)
+      : paciente.trim();
 
-        if (hoy < fechaFinSancion) {
-          const diasRestantes = Math.ceil((fechaFinSancion.getTime() - hoy.getTime()) / (1000 * 60 * 60 * 24));
-          return respuestaEstandar(
-            res, 
-            403, 
-            false, 
-            `Acción bloqueada: El paciente registra múltiples cancelaciones. No podrá solicitar nuevos turnos por ${diasRestantes} días más.`
+    // 1. Regla de penalización por cancelaciones (solo aplica a pacientes registrados en turnos normales)
+    if (!esUrgente && esObjectIdValido) {
+      const turnosCanceladosCount = await Turno.countDocuments({
+        paciente: pacienteNormalizado,
+        estado: EstadoTurno.CANCELADO,
+        activo: false,
+      });
+
+      if (turnosCanceladosCount > 3) {
+        const ultimoTurnoCancelado = await Turno.findOne({
+          paciente: pacienteNormalizado,
+          estado: EstadoTurno.CANCELADO,
+        }).sort({ _id: -1 });
+
+        if (ultimoTurnoCancelado) {
+          const fechaCancelacion = new Date(
+            ultimoTurnoCancelado._id.getTimestamp() || ultimoTurnoCancelado.fecha
           );
+          const diasPenalizacion = 15;
+          const fechaFinSancion = new Date(fechaCancelacion);
+          fechaFinSancion.setDate(fechaFinSancion.getDate() + diasPenalizacion);
+
+          if (new Date() < fechaFinSancion) {
+            const diasRestantes = Math.ceil(
+              (fechaFinSancion.getTime() - Date.now()) / (1000 * 60 * 60 * 24)
+            );
+            return respuestaEstandar(
+              res,
+              403,
+              false,
+              `Acción bloqueada: El paciente registra múltiples cancelaciones. No podrá solicitar nuevos turnos por ${diasRestantes} días más.`
+            );
+          }
         }
       }
     }
 
+    // 2. Validación y normalización de fecha
     const fechaObjTurno = new Date(fecha as string | Date);
-    
+
     if (isNaN(fechaObjTurno.getTime())) {
       return respuestaEstandar(res, 400, false, 'El formato de la fecha no es válido.');
     }
@@ -409,38 +438,72 @@ const createTurno = async (
     const mesT = String(fechaObjTurno.getUTCMonth() + 1).padStart(2, '0');
     const diaT = String(fechaObjTurno.getUTCDate()).padStart(2, '0');
     const fechaTurnoStr = `${anioT}-${mesT}-${diaT}`;
-      
+
     const hoyStr = obtenerFechaHoyStr();
 
     if (fechaTurnoStr < hoyStr) {
       return respuestaEstandar(
-        res, 
-        400, 
-        false, 
+        res,
+        400,
+        false,
         'No se pueden registrar turnos con fechas anteriores al día de hoy.'
       );
     }
 
-    const fechaNormalizada = new Date(fechaTurnoStr + 'T00:00:00.000Z');
+    const fechaNormalizada = new Date(`${fechaTurnoStr}T00:00:00.000Z`);
+
+    // 3. Validación de disponibilidad de slot (SOLO para turnos normales; se omite en urgencias)
+    if (!esUrgente) {
+      const turnoOcupado = await Turno.findOne({
+        medico,
+        fecha: fechaNormalizada,
+        hora: horaFinal,
+        estado: { $ne: EstadoTurno.CANCELADO },
+        activo: true,
+      });
+
+      if (turnoOcupado) {
+        return respuestaEstandar(
+          res,
+          409,
+          false,
+          'El horario seleccionado ya se encuentra ocupado para este profesional.'
+        );
+      }
+    }
+
+    // 4. Creación del turno (normal o sobreturno urgente)
     const datosDelTurno = {
       ...req.body,
+      paciente: pacienteNormalizado,
       fecha: fechaNormalizada,
+      hora: horaFinal,
       estado: esUrgente ? EstadoTurno.ATENDIDO : EstadoTurno.PENDIENTE,
       observaciones: observaciones || (esUrgente ? 'Ingreso por guardia médica' : ''),
     };
 
     const nuevoTurno = await Turno.create(datosDelTurno);
-    return respuestaEstandar(res, 201, true, 'Turno creado exitosamente', nuevoTurno);
-
+    return respuestaEstandar(
+      res,
+      201,
+      true,
+      esUrgente ? 'Turno urgente registrado exitosamente' : 'Turno creado exitosamente',
+      nuevoTurno
+    );
   } catch (error: unknown) {
-    const err = error as Error;
-    if ((err as any).code === 11000) {
-      return respuestaEstandar(res, 409, false, 'El paciente ya tiene asignado un turno en la misma fecha y hora', null);
+    const err = error as Error & { code?: number };
+    if (err.code === 11000) {
+      return respuestaEstandar(
+        res,
+        409,
+        false,
+        'El paciente ya tiene asignado un turno en la misma fecha y hora',
+        null
+      );
     }
     return respuestaEstandar(res, 500, false, 'Error interno del servidor', err.message);
   }
 };
-
 const updateTurno = async (
   req: Request<{ id: string }, unknown, IUpdateTurnoDTO>,
   res: Response
