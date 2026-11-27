@@ -48,6 +48,8 @@ app.use(
         credentials: true,
     })
 );
+
+//se agregaron cors  
 app.use(express.json({ limit: '100kb' }));
 app.use(auditMiddleware);
 
