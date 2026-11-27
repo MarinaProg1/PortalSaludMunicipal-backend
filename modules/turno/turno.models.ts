@@ -5,7 +5,8 @@ import { EstadoTurno } from './enum/estadoTurno.enum';
 const TurnoSchema = new Schema<ITurno>(
   {
     paciente: {
-      type: Schema.Types.Mixed, // Permite guardar tanto un ObjectId (normal) como un String (DNI / Nombre en urgencias)
+      type: Schema.Types.Mixed, 
+      ref: 'Paciente',
       required: true,
     },
     medico: {

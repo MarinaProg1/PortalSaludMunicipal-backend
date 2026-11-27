@@ -6,6 +6,7 @@ import { respuestaEstandar } from '../../utils/respuestaEstandar';
 import { Turno } from '../turno/turno.models';
 import { EstadoTurno } from '../turno/enum/estadoTurno.enum';
 import Paciente from '../paciente/paciente.models';
+import { errorParametrosPaginacion, obtenerParametrosPaginacion, respuestaPaginada } from '../../utils/paginacion';
 
 const obtenerPacienteId = (paciente: unknown): string | null => {
   if (paciente instanceof Types.ObjectId) {
@@ -148,6 +149,9 @@ export const crearExcepcionAgenda = async (req: Request, res: Response) => {
 
 export const getExcepcionesAgenda = async (req: Request, res: Response) => {
   try {
+    const paginacion = obtenerParametrosPaginacion(req.query);
+    if (!paginacion) return respuestaEstandar(res, 400, false, errorParametrosPaginacion);
+
     const { medico } = req.query;
     const filtro: Record<string, any> = { activo: true };
 
@@ -155,16 +159,23 @@ export const getExcepcionesAgenda = async (req: Request, res: Response) => {
       filtro.medico = new Types.ObjectId(medico as string);
     }
 
-    const excepciones = await ExcepcionAgenda.find(filtro)
-      .populate('medico', 'nombre apellido especialidad')
-      .sort({ fecha: 1 });
+    const [excepciones, total] = await Promise.all([
+      ExcepcionAgenda.find(filtro)
+        .populate('medico', 'nombre apellido especialidad')
+        .sort({ fecha: 1 })
+        .skip(paginacion.skip)
+        .limit(paginacion.limit),
+      ExcepcionAgenda.countDocuments(filtro),
+    ]);
 
-    return respuestaEstandar(
+    return respuestaPaginada(
       res,
       200,
-      true,
       'Excepciones de agenda obtenidas exitosamente',
-      excepciones
+      excepciones,
+      paginacion.page,
+      paginacion.limit,
+      total
     );
   } catch (error: any) {
     return respuestaEstandar(
@@ -211,6 +222,9 @@ export const desactivarExcepcionAgenda = async (req: Request, res: Response) => 
 
 export const getTurnosAReprogramar = async (req: Request, res: Response) => {
   try {
+    const paginacion = obtenerParametrosPaginacion(req.query);
+    if (!paginacion) return respuestaEstandar(res, 400, false, errorParametrosPaginacion);
+
     const hoy = new Date();
     const fechaHoyStr = [
       hoy.getFullYear(),
@@ -225,7 +239,10 @@ export const getTurnosAReprogramar = async (req: Request, res: Response) => {
     });
 
     if (excepcionesActivas.length === 0) {
-      return respuestaEstandar(res, 200, true, 'No hay excepciones activas con turnos afectados', []);
+      return respuestaPaginada(
+        res, 200, 'No hay excepciones activas con turnos afectados', [],
+        paginacion.page, paginacion.limit, 0
+      );
     }
 
     let turnosAfectados: any[] = [];
@@ -262,12 +279,14 @@ export const getTurnosAReprogramar = async (req: Request, res: Response) => {
       turnosAfectados = turnosAfectados.concat(conMotivo);
     }
 
-    return respuestaEstandar(
+    return respuestaPaginada(
       res,
       200,
-      true,
       'Turnos a reprogramar obtenidos exitosamente',
-      turnosAfectados
+      turnosAfectados.slice(paginacion.skip, paginacion.skip + paginacion.limit),
+      paginacion.page,
+      paginacion.limit,
+      turnosAfectados.length
     );
   } catch (error: any) {
     return respuestaEstandar(

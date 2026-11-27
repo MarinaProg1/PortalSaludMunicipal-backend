@@ -6,24 +6,34 @@ import { respuestaEstandar } from '../../utils/respuestaEstandar';
 import type { IMedicoDTO, IMedicoUpdateDTO } from './dtos/medico.schema';
 import { Usuario } from "../auth/usuario.models";
 import { Rol } from "../auth/enum/rol.enum";
+import { errorParametrosPaginacion, obtenerParametrosPaginacion, respuestaPaginada } from '../../utils/paginacion';
 
 const getMedico = async (req: Request, res: Response) => {
   try {
-    const { nombre, especialidades, page = "1", limit = "10" } = req.query as any;
+    const paginacion = obtenerParametrosPaginacion(req.query);
+    if (!paginacion) return respuestaEstandar(res, 400, false, errorParametrosPaginacion);
+
+    const { nombre, especialidades } = req.query as any;
     const filtro: any = { activo: true };
 
 
     if (nombre) filtro.nombre = { $regex: nombre, $options: 'i' };
     if (especialidades) filtro.especialidades = { $in: Array.isArray(especialidades) ? especialidades : [especialidades] };
 
-    const medicos = await Medico.find(filtro)
-      .populate('especialidades', 'nombre')
-      .populate('obraSocial', 'nombre')
-      .sort({ apellido: 1 })
-      .skip((Number(page)-1)*Number(limit))
-      .limit(Number(limit));
+    const [medicos, total] = await Promise.all([
+      Medico.find(filtro)
+        .populate('especialidades', 'nombre')
+        .populate('obraSocial', 'nombre')
+        .sort({ apellido: 1 })
+        .skip(paginacion.skip)
+        .limit(paginacion.limit),
+      Medico.countDocuments(filtro),
+    ]);
 
-    return respuestaEstandar(res, 200, true, 'Médicos obtenidos', medicos);
+    return respuestaPaginada(
+      res, 200, 'Médicos obtenidos', medicos,
+      paginacion.page, paginacion.limit, total
+    );
   } catch (error: any) {
     return respuestaEstandar(res, 500, false, 'Error al obtener Médicos', error.message);
   }

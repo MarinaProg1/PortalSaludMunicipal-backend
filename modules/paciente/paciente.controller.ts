@@ -10,9 +10,13 @@ import type { RequestAutenticado } from '../../middlewares/autenticar.middleware
 import { Turno } from "../turno/turno.models";
 import { ConsultaMedica } from "../consultamedica/consultamedica.models";
 import { obtenerMedicoId, idsPacientesDelMedico, pacientePerteneceAlMedico } from '../../utils/medicoScope';
+import { errorParametrosPaginacion, obtenerParametrosPaginacion, respuestaPaginada } from '../../utils/paginacion';
 
 const getPacientes = async (req: Request<unknown, unknown, unknown, IQueryPacientes>, res: Response) => {
     try {
+        const paginacion = obtenerParametrosPaginacion(req.query);
+        if (!paginacion) return respuestaEstandar(res, 400, false, errorParametrosPaginacion);
+
         const { obraSocial, dni } = req.query;
         const medicoId = obtenerMedicoId(req);
         const filtro: Record<string, any> = {};
@@ -26,11 +30,19 @@ const getPacientes = async (req: Request<unknown, unknown, unknown, IQueryPacien
             filtro._id = { $in: await idsPacientesDelMedico(medicoId) };
         }
 
-        const pacientes = await Paciente.find(filtro)
-            .populate('obraSocial')
-            .sort({ apellido: 1, nombre: 1 });
+        const [pacientes, total] = await Promise.all([
+            Paciente.find(filtro)
+                .populate('obraSocial')
+                .sort({ apellido: 1, nombre: 1 })
+                .skip(paginacion.skip)
+                .limit(paginacion.limit),
+            Paciente.countDocuments(filtro),
+        ]);
 
-        return respuestaEstandar(res, 200, true, 'Pacientes obtenidos exitosamente', pacientes);
+        return respuestaPaginada(
+            res, 200, 'Pacientes obtenidos exitosamente', pacientes,
+            paginacion.page, paginacion.limit, total
+        );
     } catch (error: any) {
         return respuestaEstandar(res, 500, false, 'Error al obtener los pacientes', error.message);
     }
@@ -293,10 +305,13 @@ const updateContactoDireccion = async (req: Request<{ id: string }, unknown, IAc
 // Por defecto incluye los turnos futuros y los de los últimos 30 días.
 // Con ?historial=true devuelve todo el historial sin filtro de fecha.
 const getTurnosPaciente = async (
-    req: Request<{ id: string }, unknown, unknown, { historial?: string }>,
+    req: Request<{ id: string }, unknown, unknown, { historial?: string; page?: string; limit?: string }>,
     res: Response
 ) => {
     try {
+        const paginacion = obtenerParametrosPaginacion(req.query);
+        if (!paginacion) return respuestaEstandar(res, 400, false, errorParametrosPaginacion);
+
         const { id } = req.params;
         const medicoId = obtenerMedicoId(req);
 
@@ -326,10 +341,15 @@ const getTurnosPaciente = async (
             filtro.fecha = { $gte: limite };
         }
 
-        const turnos = await Turno.find(filtro)
-            .populate('medico', 'nombre apellido')
-            .populate('especialidad', 'nombre')
-            .sort({ fecha: 1, hora: 1 });
+        const [turnos, total] = await Promise.all([
+            Turno.find(filtro)
+                .populate('medico', 'nombre apellido')
+                .populate('especialidad', 'nombre')
+                .sort({ fecha: 1, hora: 1 })
+                .skip(paginacion.skip)
+                .limit(paginacion.limit),
+            Turno.countDocuments(filtro),
+        ]);
 
         const consultas = await ConsultaMedica.find({
             turno: { $in: turnos.map((turno) => turno._id) },
@@ -337,10 +357,15 @@ const getTurnosPaciente = async (
             activo: true,
         }).select('turno motivo diagnostico tratamiento observaciones estado fecha');
 
-        return respuestaEstandar(res, 200, true, 'Turnos del paciente obtenidos exitosamente', {
-            turnos,
-            consultas,
-        });
+        return respuestaPaginada(
+            res,
+            200,
+            'Turnos del paciente obtenidos exitosamente',
+            { turnos, consultas },
+            paginacion.page,
+            paginacion.limit,
+            total
+        );
     } catch (error: any) {
         return respuestaEstandar(res, 500, false, 'Error al obtener los turnos del paciente', error.message);
     }

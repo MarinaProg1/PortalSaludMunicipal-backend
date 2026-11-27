@@ -1,5 +1,6 @@
-import mongoose from 'mongoose';
+import mongoose, { Types, type PopulateOptions } from 'mongoose';
 import type { Request, Response } from 'express';
+import type { ParamsDictionary } from 'express-serve-static-core';
 import { EstadoTurno } from './enum/estadoTurno.enum';
 import { Turno } from './turno.models';
 import { ICreateTurnoDTO, IQueryUrgencia, IUpdateTurnoDTO } from './dtos/turno.schema';
@@ -8,14 +9,16 @@ import { DiasSemana } from '../horarioAtencion/enum/diasSemana.enum';
 import { HorarioAtencion } from '../horarioAtencion/horarioAtencion.models';
 import { ExcepcionAgenda } from '../excepcionAgenda/excepcionAgenda.models';
 import { TipoExcepcion } from '../excepcionAgenda/enum/tipoExcepcion.enum';
-import { Types } from 'mongoose';
 import { IExcepcionAgenda } from '../excepcionAgenda/types/excepcionAgenda.interface';
 import Paciente from '../paciente/paciente.models';
 import { ConsultaMedica } from '../consultamedica/consultamedica.models';
 import type { RequestAutenticado } from '../../middlewares/autenticar.middleware';
 import { obtenerMedicoId } from '../../utils/medicoScope';
-
-
+import {
+  errorParametrosPaginacion,
+  obtenerParametrosPaginacion,
+  respuestaPaginada,
+} from '../../utils/paginacion';
 
 const DIAS_MAPA: Record<number, DiasSemana> = {
   0: DiasSemana.DOMINGO,
@@ -26,7 +29,14 @@ const DIAS_MAPA: Record<number, DiasSemana> = {
   5: DiasSemana.VIERNES,
   6: DiasSemana.SABADO,
 };
-//funcion fecha el dia de hoy en formato YYYY-MM-DD
+
+const ESTADOS_CERRADOS: readonly EstadoTurno[] = [
+  EstadoTurno.ATENDIDO,
+  EstadoTurno.FINALIZADO,
+  EstadoTurno.CANCELADO,
+];
+
+// Función fecha del día de hoy en formato YYYY-MM-DD
 const obtenerFechaHoyStr = (): string => {
   const hoyObj = new Date();
   const anio = hoyObj.getFullYear();
@@ -35,8 +45,6 @@ const obtenerFechaHoyStr = (): string => {
   return `${anio}-${mes}-${dia}`;
 };
 
-// Un turno pendiente/confirmado cuya fecha y hora ya pasaron se muestra como vencido.
-// Se usa la fecha ISO (UTC) porque los turnos se guardan a las 00:00Z del dia elegido.
 const estaVencido = (turno: { fecha: Date | string; hora?: string; estado?: string }): boolean => {
   const estado = String(turno.estado || '').toLowerCase();
   if (estado !== EstadoTurno.PENDIENTE && estado !== EstadoTurno.CONFIRMADO) {
@@ -59,7 +67,7 @@ const generarSlots = (horaInicio: string, horaFin: string, duracionMinutos: numb
   const slots: string[] = [];
   const [hInicio = 0, mInicio = 0] = horaInicio.split(':').map(Number);
   const [hFin = 0, mFin = 0] = horaFin.split(':').map(Number);
-  
+
   let minutosActuales = hInicio * 60 + mInicio;
   const minutosFin = hFin * 60 + mFin;
 
@@ -72,71 +80,229 @@ const generarSlots = (horaInicio: string, horaFin: string, duracionMinutos: numb
   return slots;
 };
 
+const esObjectIdHexValido = (valor: unknown): valor is string => {
+  return (
+    typeof valor === 'string' &&
+    /^[0-9a-fA-F]{24}$/.test(valor.trim()) &&
+    Types.ObjectId.isValid(valor.trim())
+  );
+};
+
+const poblarPacientesSiCorresponde = async (
+  turnosDocs: any[],
+  populateConfig: PopulateOptions | PopulateOptions[]
+) => {
+  if (!Array.isArray(turnosDocs) || turnosDocs.length === 0) return;
+
+  const turnosConId = turnosDocs.filter((t) => {
+    const pac = t?.paciente;
+    if (!pac || typeof pac === 'string') return false;
+    if (pac instanceof Types.ObjectId) return true;
+    return esObjectIdHexValido(String(pac));
+  });
+
+  if (turnosConId.length > 0) {
+    await Paciente.populate(turnosConId, populateConfig);
+  }
+};
+
+const formatearTurnoConPaciente = (turnoDoc: any) => {
+  const obj = typeof turnoDoc?.toObject === 'function' ? turnoDoc.toObject() : { ...turnoDoc };
+  const pacienteTexto =
+    typeof obj.pacienteTexto === 'string' && obj.pacienteTexto.trim()
+      ? obj.pacienteTexto.trim()
+      : null;
+
+  if (typeof obj.paciente === 'string' && obj.paciente.trim()) {
+    obj.pacienteNombre = obj.paciente.trim();
+    obj.esUrgencia = Boolean(obj.esUrgencia) || true;
+  } else if (pacienteTexto && !obj.paciente) {
+    obj.paciente = pacienteTexto;
+    obj.pacienteNombre = pacienteTexto;
+    obj.esUrgencia = Boolean(obj.esUrgencia) || true;
+  } else if (obj.paciente && typeof obj.paciente === 'object') {
+    const ape = obj.paciente.apellido || '';
+    const nom = obj.paciente.nombre || '';
+    obj.pacienteNombre = `${ape}${ape && nom ? ', ' : ''}${nom}`.trim() || 'Paciente';
+  }
+
+  return obj;
+};
+
+// Aplica filtro de paciente cuando el usuario autenticado tiene rol PACIENTE.
+const resolverFiltroPacienteSiCorresponde = async (
+  req: Request,
+  filtro: Record<string, any>
+): Promise<boolean> => {
+  const usuario = (req as unknown as RequestAutenticado).usuario;
+  const rol = String(usuario?.rol || '').toUpperCase();
+
+  if (rol !== 'PACIENTE') {
+    return true;
+  }
+
+  if (!usuario?.email) {
+    return false;
+  }
+
+  const pacienteDoc = await Paciente.findOne({
+    email: String(usuario.email).toLowerCase(),
+  }).select('_id');
+
+  if (!pacienteDoc) {
+    return false;
+  }
+
+  filtro.paciente = pacienteDoc._id;
+  return true;
+};
+
 const getTurnos = async (
-  req: Request<unknown, unknown, unknown, { id?: string; especialidad?: string; medico?: string; fecha?: string; historico?: string }>,
+  req: Request<
+    ParamsDictionary,
+    unknown,
+    unknown,
+    {
+      id?: string;
+      especialidad?: string;
+      medico?: string;
+      fecha?: string;
+      historico?: string;
+      page?: string;
+      limit?: string;
+    }
+  >,
   res: Response
 ) => {
   try {
+    const paginacion = obtenerParametrosPaginacion(req.query);
+    if (!paginacion) return respuestaEstandar(res, 400, false, errorParametrosPaginacion);
+
     const { id, especialidad, medico, fecha, historico } = req.query;
+    const medicoAutenticadoId = obtenerMedicoId(req);
 
     const filtro: Record<string, any> = { activo: true };
 
     if (id) {
+      if (!Types.ObjectId.isValid(id)) {
+        return respuestaEstandar(res, 400, false, 'ID de turno inválido');
+      }
       filtro._id = new Types.ObjectId(id);
     }
 
+    const pacienteValido = await resolverFiltroPacienteSiCorresponde(req, filtro);
+    if (!pacienteValido) {
+      return respuestaEstandar(
+        res,
+        404,
+        false,
+        'No se encontró la ficha de paciente asociada a tu usuario'
+      );
+    }
+
     if (especialidad) {
+      if (!Types.ObjectId.isValid(especialidad)) {
+        return respuestaEstandar(res, 400, false, 'ID de especialidad inválido');
+      }
       filtro.especialidad = new Types.ObjectId(especialidad);
     }
 
-    if (medico) {
+    if (medicoAutenticadoId) {
+      if (!Types.ObjectId.isValid(medicoAutenticadoId)) {
+        return respuestaEstandar(res, 400, false, 'ID de médico inválido');
+      }
+      filtro.medico = new Types.ObjectId(medicoAutenticadoId);
+    } else if (medico) {
+      if (!Types.ObjectId.isValid(medico)) {
+        return respuestaEstandar(res, 400, false, 'ID de médico inválido');
+      }
       filtro.medico = new Types.ObjectId(medico);
     }
 
-if (fecha) {
-  const inicioDia = new Date(`${fecha}T00:00:00.000Z`);
-  const finDia = new Date(`${fecha}T23:59:59.999Z`);
-  filtro.fecha = { $gte: inicioDia, $lte: finDia };
-} else if (historico !== 'true') {
-  const hoyStr = obtenerFechaHoyStr();
-  const inicioHoy = new Date(`${hoyStr}T00:00:00.000Z`);
-  filtro.fecha = { $gte: inicioHoy };
-}
+    if (fecha) {
+      const inicioDia = new Date(`${fecha}T00:00:00.000Z`);
+      const finDia = new Date(`${fecha}T23:59:59.999Z`);
+      filtro.fecha = { $gte: inicioDia, $lte: finDia };
+    } else if (historico !== 'true') {
+      const hoyStr = obtenerFechaHoyStr();
+      const inicioHoy = new Date(`${hoyStr}T00:00:00.000Z`);
+      filtro.fecha = { $gte: inicioHoy };
+    }
 
-    const pacientePopulate = {
+    const pacientePopulate: PopulateOptions = {
       path: 'paciente',
       select: 'nombre apellido obraSocial',
       populate: {
         path: 'obraSocial',
-        select: 'razonSocial' 
-      }
+        select: 'razonSocial',
+      },
     };
 
-    const turnos = await Turno.find(filtro)
-      .populate(pacientePopulate)
-      .populate('medico', 'nombre apellido')
-      .populate('especialidad', 'nombre')
-      .sort({ fecha: 1, hora: 1 });
+    const [turnosRaw, total] = await Promise.all([
+      Turno.find(filtro)
+        .populate('medico', 'nombre apellido')
+        .populate('especialidad', 'nombre')
+        .sort({ fecha: 1, hora: 1 })
+        .skip(paginacion.skip)
+        .limit(paginacion.limit),
+      Turno.countDocuments(filtro),
+    ]);
 
-    return respuestaEstandar(res, 200, true, 'Turnos obtenidos exitosamente', turnos);
+    await poblarPacientesSiCorresponde(turnosRaw, pacientePopulate);
+
+    const turnoIds = turnosRaw.map((t) => t._id);
+    const consultasAsociadas =
+      turnoIds.length > 0
+        ? await ConsultaMedica.find({ turno: { $in: turnoIds }, activo: true }).select('turno')
+        : [];
+    const turnosConConsulta = new Set(consultasAsociadas.map((c) => String(c.turno)));
+
+    const turnos = turnosRaw.map((doc) => {
+      const formateado = formatearTurnoConPaciente(doc);
+      const tieneConsulta = turnosConConsulta.has(String(doc._id));
+      const estadoActual = String(formateado.estado || '').toLowerCase() as EstadoTurno;
+      const estadoEfectivo =
+        tieneConsulta &&
+        estadoActual !== EstadoTurno.ATENDIDO &&
+        estadoActual !== EstadoTurno.FINALIZADO
+          ? EstadoTurno.ATENDIDO
+          : estadoActual || EstadoTurno.PENDIENTE;
+
+      return {
+        ...formateado,
+        estado: estadoEfectivo,
+        tieneConsulta,
+        vencido: estaVencido({ ...formateado, estado: estadoEfectivo }),
+      };
+    });
+
+    return respuestaPaginada(
+      res,
+      200,
+      'Turnos obtenidos exitosamente',
+      turnos,
+      paginacion.page,
+      paginacion.limit,
+      total
+    );
   } catch (error: any) {
+    console.error('Error en getTurnos:', error);
     return respuestaEstandar(res, 500, false, 'Error interno del servidor', error.message);
   }
 };
-
 
 const getTurnoById = async (req: Request<{ id: string }>, res: Response) => {
   try {
     const { id } = req.params;
     const medicoId = obtenerMedicoId(req);
 
-    const pacientePopulate = {
+    const pacientePopulate: PopulateOptions = {
       path: 'paciente',
       select: 'nombre apellido dni telefono obraSocial',
       populate: {
         path: 'obraSocial',
-        select: 'razonSocial'
-      }
+        select: 'razonSocial',
+      },
     };
 
     const filtro: Record<string, any> = { _id: id };
@@ -145,7 +311,6 @@ const getTurnoById = async (req: Request<{ id: string }>, res: Response) => {
     }
 
     const turno = await Turno.findOne(filtro)
-      .populate(pacientePopulate)
       .populate('medico', 'nombre apellido')
       .populate('especialidad', 'nombre');
 
@@ -153,9 +318,28 @@ const getTurnoById = async (req: Request<{ id: string }>, res: Response) => {
       return respuestaEstandar(res, 404, false, `Turno no encontrado con ID ${id}`);
     }
 
+    await poblarPacientesSiCorresponde([turno], pacientePopulate);
+    const turnoFormateado = formatearTurnoConPaciente(turno);
+
+    const consultaExistente = await ConsultaMedica.findOne({
+      turno: turno._id,
+      activo: true,
+    }).select('_id');
+
+    const tieneConsulta = Boolean(consultaExistente);
+    const estadoActual = String(turno.estado || '').toLowerCase() as EstadoTurno;
+    const estadoEfectivo =
+      tieneConsulta &&
+      estadoActual !== EstadoTurno.ATENDIDO &&
+      estadoActual !== EstadoTurno.FINALIZADO
+        ? EstadoTurno.ATENDIDO
+        : estadoActual || EstadoTurno.PENDIENTE;
+
     return respuestaEstandar(res, 200, true, 'Turno obtenido exitosamente', {
-      ...turno.toObject(),
-      vencido: estaVencido(turno),
+      ...turnoFormateado,
+      estado: estadoEfectivo,
+      tieneConsulta,
+      vencido: estaVencido({ ...turnoFormateado, estado: estadoEfectivo }),
     });
   } catch (error: any) {
     return respuestaEstandar(res, 400, false, 'ID con formato inválido', error.message);
@@ -164,14 +348,20 @@ const getTurnoById = async (req: Request<{ id: string }>, res: Response) => {
 
 const getTurnosDisponibles = async (req: Request, res: Response) => {
   try {
-    const { medico, fecha } = req.query as { medico?: string; fecha?: string };
+    const medicoScopeId = obtenerMedicoId(req);
+    const { medico: medicoQuery, fecha } = req.query as { medico?: string; fecha?: string };
+    const medico = medicoScopeId || medicoQuery;
 
     if (!medico || !fecha) {
       return respuestaEstandar(res, 400, false, 'El ID del médico y la fecha son obligatorios', null);
     }
 
+    if (!Types.ObjectId.isValid(medico)) {
+      return respuestaEstandar(res, 400, false, 'El ID del médico no es válido', null);
+    }
+
     const fechaObjTurno = new Date(fecha as string | Date);
-    
+
     if (isNaN(fechaObjTurno.getTime())) {
       return respuestaEstandar(res, 400, false, 'El formato de la fecha no es válido.');
     }
@@ -179,7 +369,7 @@ const getTurnosDisponibles = async (req: Request, res: Response) => {
     const anioT = fechaObjTurno.getUTCFullYear();
     const mesT = String(fechaObjTurno.getUTCMonth() + 1).padStart(2, '0');
     const diaT = String(fechaObjTurno.getUTCDate()).padStart(2, '0');
-   
+
     const fechaTurnoStr = `${anioT}-${mesT}-${diaT}`;
     const hoyStr = obtenerFechaHoyStr();
 
@@ -200,7 +390,7 @@ const getTurnosDisponibles = async (req: Request, res: Response) => {
     const excepcionDia = await ExcepcionAgenda.findOne<IExcepcionAgenda>({
       medico,
       fecha: { $gte: inicioDia, $lte: finDia },
-      activo: true
+      activo: true,
     });
 
     let todosLosSlots: string[] = [];
@@ -212,9 +402,13 @@ const getTurnosDisponibles = async (req: Request, res: Response) => {
       if (excepcionDia.tipo === TipoExcepcion.BLOQUEO_TOTAL) {
         return respuestaEstandar(res, 200, true, `El médico no atiende este día: ${motivoExcepcion}`, {
           fecha: fechaTurnoStr,
-          horariosDisponibles: []
+          horariosDisponibles: [],
         });
-      } else if (excepcionDia.tipo === TipoExcepcion.MODIFICACION_HORARIO && excepcionDia.horaInicio && excepcionDia.horaFin) {
+      } else if (
+        excepcionDia.tipo === TipoExcepcion.MODIFICACION_HORARIO &&
+        excepcionDia.horaInicio &&
+        excepcionDia.horaFin
+      ) {
         duracionTurno = excepcionDia.duracionTurnoMinutos || 30;
         todosLosSlots = generarSlots(excepcionDia.horaInicio, excepcionDia.horaFin, duracionTurno);
       }
@@ -222,16 +416,16 @@ const getTurnosDisponibles = async (req: Request, res: Response) => {
       const horariosAtencion = await HorarioAtencion.find({
         medico: new Types.ObjectId(medico),
         diaSemana: diaNombre,
-        activo: true
+        activo: true,
       });
 
       if (!horariosAtencion || horariosAtencion.length === 0) {
         return respuestaEstandar(res, 200, true, 'El médico no atiende en el día seleccionado', {
-          horariosDisponibles: []
+          horariosDisponibles: [],
         });
       }
 
-      horariosAtencion.forEach(bloque => {
+      horariosAtencion.forEach((bloque) => {
         duracionTurno = bloque.duracionTurnoMinutos;
         const slotsBloque = generarSlots(bloque.horaInicio, bloque.horaFin, bloque.duracionTurnoMinutos);
         todosLosSlots = todosLosSlots.concat(slotsBloque);
@@ -242,20 +436,19 @@ const getTurnosDisponibles = async (req: Request, res: Response) => {
       medico: new Types.ObjectId(medico),
       fecha: { $gte: inicioDia, $lte: finDia },
       activo: true,
-      estado: { $ne: EstadoTurno.CANCELADO }
+      estado: { $ne: EstadoTurno.CANCELADO },
     });
 
-    const horasOcupadas = turnosOcupados.map(t => t.hora);
-    const horariosLibres = todosLosSlots.filter(slot => !horasOcupadas.includes(slot));
+    const horasOcupadas = turnosOcupados.map((t) => t.hora);
+    const horariosLibres = todosLosSlots.filter((slot) => !horasOcupadas.includes(slot));
 
     return respuestaEstandar(res, 200, true, 'Disponibilidad obtenida exitosamente', {
       fecha: fechaTurnoStr,
       diaSemana: diaNombre,
       duracionTurnoMinutos: duracionTurno,
-      todosLosSlots,            
-      horariosDisponibles: horariosLibres 
+      todosLosSlots,
+      horariosDisponibles: horariosLibres,
     });
-
   } catch (error: unknown) {
     const err = error as Error;
     return respuestaEstandar(res, 500, false, 'Error al calcular los turnos disponibles', err.message);
@@ -264,10 +457,20 @@ const getTurnosDisponibles = async (req: Request, res: Response) => {
 
 const getDisponibilidadMes = async (req: Request, res: Response) => {
   try {
-    const { medico, anio, mes } = req.query as { medico?: string; anio?: string; mes?: string };
+    const medicoScopeId = obtenerMedicoId(req);
+    const { medico: medicoQuery, anio, mes } = req.query as {
+      medico?: string;
+      anio?: string;
+      mes?: string;
+    };
+    const medico = medicoScopeId || medicoQuery;
 
     if (!medico || !anio || !mes) {
       return respuestaEstandar(res, 400, false, 'Faltan parámetros obligatorios (medico, anio, mes)', null);
+    }
+
+    if (!Types.ObjectId.isValid(medico)) {
+      return respuestaEstandar(res, 400, false, 'El ID del médico no es válido', null);
     }
 
     const anioNum = parseInt(anio, 10);
@@ -302,7 +505,7 @@ const getDisponibilidadMes = async (req: Request, res: Response) => {
       const excepcionDia = await ExcepcionAgenda.findOne<IExcepcionAgenda>({
         medico,
         fecha: { $gte: inicioDia, $lte: finDia },
-        activo: true
+        activo: true,
       });
 
       let slotsTeoricos: string[] = [];
@@ -311,13 +514,17 @@ const getDisponibilidadMes = async (req: Request, res: Response) => {
         if (excepcionDia.tipo === TipoExcepcion.BLOQUEO_TOTAL) {
           diasDisponibilidad.push({ fecha: fechaStr, diaNum: dia, tieneDisponibilidad: false, totalLibres: 0 });
           continue;
-        } else if (excepcionDia.tipo === TipoExcepcion.MODIFICACION_HORARIO && excepcionDia.horaInicio && excepcionDia.horaFin) {
+        } else if (
+          excepcionDia.tipo === TipoExcepcion.MODIFICACION_HORARIO &&
+          excepcionDia.horaInicio &&
+          excepcionDia.horaFin
+        ) {
           const duracion = excepcionDia.duracionTurnoMinutos || 30;
           slotsTeoricos = generarSlots(excepcionDia.horaInicio, excepcionDia.horaFin, duracion);
         }
       } else {
-        const bloquesDia = horariosAtencion.filter(h => h.diaSemana === diaNombre);
-        bloquesDia.forEach(bloque => {
+        const bloquesDia = horariosAtencion.filter((h) => h.diaSemana === diaNombre);
+        bloquesDia.forEach((bloque) => {
           const slotsBloque = generarSlots(bloque.horaInicio, bloque.horaFin, bloque.duracionTurnoMinutos);
           slotsTeoricos = slotsTeoricos.concat(slotsBloque);
         });
@@ -332,22 +539,20 @@ const getDisponibilidadMes = async (req: Request, res: Response) => {
         medico: new Types.ObjectId(medico),
         fecha: { $gte: inicioDia, $lte: finDia },
         activo: true,
-        estado: { $ne: EstadoTurno.CANCELADO }
+        estado: { $ne: EstadoTurno.CANCELADO },
       });
 
-      const horasOcupadas = turnosOcupados.map(t => t.hora);
-      const slotsLibres = slotsTeoricos.filter(slot => !horasOcupadas.includes(slot));
+      const horasOcupadas = turnosOcupados.map((t) => t.hora);
+      const slotsLibres = slotsTeoricos.filter((slot) => !horasOcupadas.includes(slot));
 
       diasDisponibilidad.push({
         fecha: fechaStr,
         diaNum: dia,
         tieneDisponibilidad: slotsLibres.length > 0,
-        totalLibres: slotsLibres.length
+        totalLibres: slotsLibres.length,
       });
     }
-
     return respuestaEstandar(res, 200, true, 'Disponibilidad mensual obtenida exitosamente', diasDisponibilidad);
-
   } catch (error: unknown) {
     const err = error as Error;
     return respuestaEstandar(res, 500, false, 'Error al calcular la disponibilidad mensual', err.message);
@@ -372,6 +577,22 @@ const createTurno = async (
       );
     }
 
+    const pacienteTextoRaw = typeof paciente === 'string' ? paciente.trim() : '';
+    const esObjectId = esObjectIdHexValido(paciente);
+
+    if (!esUrgente && !esObjectId) {
+      return respuestaEstandar(res, 400, false, 'El ID del paciente no es válido para un turno programado.');
+    }
+
+    if (esUrgente && !pacienteTextoRaw) {
+      return respuestaEstandar(
+        res,
+        400,
+        false,
+        'Debe indicar el paciente o referencia para el turno urgente.'
+      );
+    }
+
     // Si es urgencia y no vino hora, tomamos la hora actual (HH:mm)
     const horaFinal = hora?.trim() || new Date().toTimeString().slice(0, 5);
 
@@ -384,23 +605,21 @@ const createTurno = async (
       );
     }
 
-    // Verificamos si es un paciente registrado (ObjectId) o texto libre (urgencia)
-    const esObjectIdValido = !esUrgente && mongoose.Types.ObjectId.isValid(paciente);
-    const pacienteNormalizado = esObjectIdValido
-      ? new mongoose.Types.ObjectId(paciente)
-      : paciente.trim();
+    const pacienteIdNormalizado = esObjectId
+      ? new mongoose.Types.ObjectId(pacienteTextoRaw)
+      : null;
 
     // 1. Regla de penalización por cancelaciones (solo aplica a pacientes registrados en turnos normales)
-    if (!esUrgente && esObjectIdValido) {
+    if (!esUrgente && pacienteIdNormalizado) {
       const turnosCanceladosCount = await Turno.countDocuments({
-        paciente: pacienteNormalizado,
+        paciente: pacienteIdNormalizado,
         estado: EstadoTurno.CANCELADO,
         activo: false,
       });
 
       if (turnosCanceladosCount > 3) {
         const ultimoTurnoCancelado = await Turno.findOne({
-          paciente: pacienteNormalizado,
+          paciente: pacienteIdNormalizado,
           estado: EstadoTurno.CANCELADO,
         }).sort({ _id: -1 });
 
@@ -472,10 +691,12 @@ const createTurno = async (
       }
     }
 
-    // 4. Creación del turno (normal o sobreturno urgente)
-    const datosDelTurno = {
+    // 4. Creación del turno únicamente en la colección Turno (nunca crea registro en Paciente)
+    const datosDelTurno: Record<string, any> = {
       ...req.body,
-      paciente: pacienteNormalizado,
+      paciente: pacienteIdNormalizado ?? pacienteTextoRaw,
+      pacienteTexto: pacienteIdNormalizado ? null : pacienteTextoRaw,
+      esUrgencia: esUrgente,
       fecha: fechaNormalizada,
       hora: horaFinal,
       estado: esUrgente ? EstadoTurno.ATENDIDO : EstadoTurno.PENDIENTE,
@@ -483,15 +704,16 @@ const createTurno = async (
     };
 
     const nuevoTurno = await Turno.create(datosDelTurno);
+
     return respuestaEstandar(
       res,
       201,
       true,
       esUrgente ? 'Turno urgente registrado exitosamente' : 'Turno creado exitosamente',
-      nuevoTurno
+      formatearTurnoConPaciente(nuevoTurno)
     );
   } catch (error: unknown) {
-    const err = error as Error & { code?: number };
+    const err = error as Error & { code?: number; name?: string };
     if (err.code === 11000) {
       return respuestaEstandar(
         res,
@@ -501,9 +723,19 @@ const createTurno = async (
         null
       );
     }
+    if (err.name === 'CastError' || err.name === 'ValidationError') {
+      return respuestaEstandar(
+        res,
+        400,
+        false,
+        'Datos inválidos para registrar el turno. Verificá que el schema de Turno admita texto en paciente o pacienteTexto para urgencias.',
+        err.message
+      );
+    }
     return respuestaEstandar(res, 500, false, 'Error interno del servidor', err.message);
   }
 };
+
 const updateTurno = async (
   req: Request<{ id: string }, unknown, IUpdateTurnoDTO>,
   res: Response
@@ -517,42 +749,49 @@ const updateTurno = async (
     if (!turnoExistente) {
       return respuestaEstandar(res, 404, false, `Turno no encontrado con ID ${id}`);
     }
-    if (turnoExistente.estado === EstadoTurno.ATENDIDO) {
+    if (String(turnoExistente.estado || '').toLowerCase() === EstadoTurno.ATENDIDO) {
       return respuestaEstandar(
-        res, 
-        400, 
-        false, 
+        res,
+        400,
+        false,
         'No se puede modificar este turno porque ya se encuentra en estado ATENDIDO.'
       );
     }
 
-    const pacientePopulate = {
+    const pacientePopulate: PopulateOptions = {
       path: 'paciente',
       select: 'nombre apellido obraSocial',
       populate: {
         path: 'obraSocial',
-        select: 'razonSocial'
-      }
+        select: 'razonSocial',
+      },
     };
 
-    const turnoActualizado = await Turno.findByIdAndUpdate(
-      id,
-      datosActualizacion,
-      { new: true, runValidators: true }
-    )
-      .populate(pacientePopulate)
+    const turnoActualizado = await Turno.findByIdAndUpdate(id, datosActualizacion, {
+      new: true,
+      runValidators: true,
+    })
       .populate('medico', 'nombre apellido')
       .populate('especialidad', 'nombre');
 
-    return respuestaEstandar(res, 200, true, 'Turno actualizado exitosamente', turnoActualizado);
-    
+    if (turnoActualizado) {
+      await poblarPacientesSiCorresponde([turnoActualizado], pacientePopulate);
+    }
+
+    return respuestaEstandar(
+      res,
+      200,
+      true,
+      'Turno actualizado exitosamente',
+      turnoActualizado ? formatearTurnoConPaciente(turnoActualizado) : null
+    );
   } catch (error: any) {
     if (error.code === 11000) {
       return respuestaEstandar(
-        res, 
-        409, 
-        false, 
-        'El médico ya tiene asignado un turno en la misma fecha y hora', 
+        res,
+        409,
+        false,
+        'El médico ya tiene asignado un turno en la misma fecha y hora',
         null
       );
     }
@@ -597,28 +836,30 @@ const marcarAtendido = async (req: Request<{ id: string }>, res: Response) => {
       return respuestaEstandar(res, 404, false, `Turno no encontrado con ID ${id}`);
     }
 
-    // Un medico solo puede cerrar sus propios turnos.
+    // Un médico solo puede cerrar sus propios turnos.
     if (medicoId && String(turno.medico) !== medicoId) {
       return respuestaEstandar(res, 403, false, 'El turno no pertenece al medico autenticado');
     }
 
-    if (turno.estado === EstadoTurno.ATENDIDO || turno.estado === EstadoTurno.FINALIZADO) {
+    const estadoActual = String(turno.estado || '').toLowerCase();
+
+    if (estadoActual === EstadoTurno.ATENDIDO || estadoActual === EstadoTurno.FINALIZADO) {
       return respuestaEstandar(res, 400, false, 'Este turno ya se encuentra atendido y no puede modificarse.');
     }
 
-    if (turno.estado === EstadoTurno.CANCELADO) {
+    if (estadoActual === EstadoTurno.CANCELADO) {
       return respuestaEstandar(res, 400, false, 'No se puede atender un turno cancelado.');
     }
 
     const fechaTurnoStr = new Date(turno.fecha).toISOString().slice(0, 10);
     const hoyStr = obtenerFechaHoyStr();
 
-    // Se permiten turnos de hoy y tambien vencidos (para poder cerrarlos).
+    // Se permiten turnos de hoy y también vencidos (para poder cerrarlos).
     if (fechaTurnoStr > hoyStr) {
       return respuestaEstandar(
-        res, 
-        400, 
-        false, 
+        res,
+        400,
+        false,
         'Acción no permitida: Solo se pueden atender turnos programados para hoy o fechas anteriores.'
       );
     }
@@ -627,46 +868,61 @@ const marcarAtendido = async (req: Request<{ id: string }>, res: Response) => {
     await turno.save();
 
     return respuestaEstandar(res, 200, true, 'Turno marcado como atendido exitosamente', {
-      ...turno.toObject(),
+      ...formatearTurnoConPaciente(turno),
+      estado: EstadoTurno.ATENDIDO,
+      tieneConsulta: true,
       vencido: false,
     });
-    
   } catch (error: any) {
     return respuestaEstandar(res, 500, false, 'Error de servidor', error.message);
   }
 };
+
 const getTurnosPendientesHistoricos = async (req: Request, res: Response) => {
   try {
+    const paginacion = obtenerParametrosPaginacion(req.query);
+    if (!paginacion) return respuestaEstandar(res, 400, false, errorParametrosPaginacion);
+
     const hoyStr = obtenerFechaHoyStr();
     const finHoy = new Date(`${hoyStr}T23:59:59.999Z`);
+    const filtro = {
+      fecha: { $lte: finHoy },
+      activo: true,
+      estado: {
+        $nin: ESTADOS_CERRADOS,
+      },
+    };
 
-    const pacientePopulate = {
+    const pacientePopulate: PopulateOptions = {
       path: 'paciente',
       select: 'nombre apellido obraSocial dni telefono',
       populate: {
         path: 'obraSocial',
-        select: 'razonSocial'
-      }
+        select: 'razonSocial',
+      },
     };
 
-    const turnosHistoricos = await Turno.find({
-      fecha: { $lte: finHoy },
-      activo: true,
-      estado: { 
-        $nin: [EstadoTurno.ATENDIDO, EstadoTurno.FINALIZADO, EstadoTurno.CANCELADO] 
-      }
-    })
-      .populate(pacientePopulate)
-      .populate('medico', 'nombre apellido especialidad')
-      .populate('especialidad', 'nombre')
-      .sort({ fecha: -1, hora: -1 });
+    const [turnosRaw, total] = await Promise.all([
+      Turno.find(filtro)
+        .populate('medico', 'nombre apellido especialidad')
+        .populate('especialidad', 'nombre')
+        .sort({ fecha: -1, hora: -1 })
+        .skip(paginacion.skip)
+        .limit(paginacion.limit),
+      Turno.countDocuments(filtro),
+    ]);
 
-    return respuestaEstandar(
-      res, 
-      200, 
-      true, 
-      'Turnos pendientes históricos obtenidos exitosamente', 
-      turnosHistoricos
+    await poblarPacientesSiCorresponde(turnosRaw, pacientePopulate);
+    const turnosHistoricos = turnosRaw.map(formatearTurnoConPaciente);
+
+    return respuestaPaginada(
+      res,
+      200,
+      'Turnos pendientes históricos obtenidos exitosamente',
+      turnosHistoricos,
+      paginacion.page,
+      paginacion.limit,
+      total
     );
   } catch (error: unknown) {
     const err = error as Error;
@@ -684,20 +940,21 @@ const cancelarTurno = async (req: Request<{ id: string }>, res: Response) => {
       return respuestaEstandar(res, 404, false, `Turno no encontrado con ID ${id}`);
     }
 
-    if (turno.estado === EstadoTurno.ATENDIDO) {
+    const estadoActual = String(turno.estado || '').toLowerCase();
+
+    if (estadoActual === EstadoTurno.ATENDIDO || estadoActual === EstadoTurno.FINALIZADO) {
       return respuestaEstandar(res, 400, false, 'No se puede cancelar un turno que ya ha sido atendido.');
     }
 
-    if (turno.estado === EstadoTurno.CANCELADO) {
+    if (estadoActual === EstadoTurno.CANCELADO) {
       return respuestaEstandar(res, 400, false, 'Este turno ya se encuentra cancelado.');
     }
 
     turno.estado = EstadoTurno.CANCELADO;
-    turno.activo = false; 
+    turno.activo = false;
     await turno.save();
 
     return respuestaEstandar(res, 200, true, 'Turno cancelado exitosamente', turno);
-
   } catch (error: unknown) {
     const err = error as Error;
     return respuestaEstandar(res, 500, false, 'Error al cancelar el turno', err.message);
@@ -705,11 +962,13 @@ const cancelarTurno = async (req: Request<{ id: string }>, res: Response) => {
 };
 
 const getMisTurnos = async (
-  req: Request<unknown, unknown, unknown, { historial?: string }>,
+  req: Request<unknown, unknown, unknown, { historial?: string; page?: string; limit?: string }>,
   res: Response
 ) => {
   try {
-    // CORRECCIÓN DEL CASTEO: Se pasa primero por unknown para evitar conflicto de tipos
+    const paginacion = obtenerParametrosPaginacion(req.query);
+    if (!paginacion) return respuestaEstandar(res, 400, false, errorParametrosPaginacion);
+
     const usuario = (req as unknown as RequestAutenticado).usuario;
 
     if (!usuario?.email) {
@@ -731,12 +990,25 @@ const getMisTurnos = async (
       filtro.fecha = { $gte: limite };
     }
 
-    const turnos = await Turno.find(filtro)
-      .populate('medico', 'nombre apellido')
-      .populate('especialidad', 'nombre')
-      .sort({ fecha: 1, hora: 1 });
+    const [turnos, total] = await Promise.all([
+      Turno.find(filtro)
+        .populate('medico', 'nombre apellido')
+        .populate('especialidad', 'nombre')
+        .sort({ fecha: 1, hora: 1 })
+        .skip(paginacion.skip)
+        .limit(paginacion.limit),
+      Turno.countDocuments(filtro),
+    ]);
 
-    return respuestaEstandar(res, 200, true, 'Turnos obtenidos exitosamente', turnos);
+    return respuestaPaginada(
+      res,
+      200,
+      'Turnos obtenidos exitosamente',
+      turnos,
+      paginacion.page,
+      paginacion.limit,
+      total
+    );
   } catch (error: any) {
     return respuestaEstandar(res, 500, false, 'Error al obtener los turnos', error.message);
   }
@@ -744,7 +1016,6 @@ const getMisTurnos = async (
 
 const getMiTurnoById = async (req: Request<{ id: string }>, res: Response) => {
   try {
-    // CORRECCIÓN DEL CASTEO: Se pasa primero por unknown para evitar conflicto de tipos
     const usuario = (req as unknown as RequestAutenticado).usuario;
 
     if (!usuario?.email) {
@@ -781,91 +1052,18 @@ const getMiTurnoById = async (req: Request<{ id: string }>, res: Response) => {
     return respuestaEstandar(res, 400, false, 'Error al obtener el turno', error.message);
   }
 };
-export const getTurnosAReprogramar = async (req: Request, res: Response) => {
-  try {
-    const hoy = new Date();
-    const fechaHoyStr = [
-      hoy.getFullYear(),
-      String(hoy.getMonth() + 1).padStart(2, '0'),
-      String(hoy.getDate()).padStart(2, '0'),
-    ].join('-');
-    const inicioHoy = new Date(`${fechaHoyStr}T00:00:00.000Z`);
 
-    // 1. Buscamos todas las excepciones activas desde hoy hacia adelante
-    const excepcionesActivas = await ExcepcionAgenda.find({
-      activo: true,
-      fecha: { $gte: inicioHoy },
-    });
-
-    if (excepcionesActivas.length === 0) {
-      return respuestaEstandar(res, 200, true, 'No hay excepciones activas con turnos afectados', []);
-    }
-
-    let turnosAfectados: any[] = [];
-
-    for (const exc of excepcionesActivas) {
-      const fechaExcStr = new Date(exc.fecha).toISOString().split('T')[0];
-      const inicioDia = new Date(`${fechaExcStr}T00:00:00.000Z`);
-      const finDia = new Date(`${fechaExcStr}T23:59:59.999Z`);
-
-      const turnosEnFecha = await Turno.find({
-        medico: exc.medico,
-        fecha: { $gte: inicioDia, $lte: finDia },
-        activo: true,
-        estado: { $in: [EstadoTurno.PENDIENTE, EstadoTurno.CONFIRMADO] },
-      })
-        .populate('paciente', 'nombre apellido telefono email dni')
-        .populate('medico', 'nombre apellido')
-        .populate('especialidad', 'nombre')
-        .sort({ hora: 1 });
-
-      // Si es modificación de horario, filtramos solo los que quedaron fuera del nuevo rango
-      const filtrados = turnosEnFecha.filter((turno) => {
-        if (exc.tipo === TipoExcepcion.BLOQUEO_TOTAL) return true;
-        if (exc.tipo === TipoExcepcion.MODIFICACION_HORARIO && exc.horaInicio && exc.horaFin) {
-          return turno.hora < exc.horaInicio || turno.hora >= exc.horaFin;
-        }
-        return false;
-      });
-
-      // Agregamos el motivo de la excepción a cada turno para contexto en el front
-      const conMotivo = filtrados.map((t) => ({
-        ...t.toJSON(),
-        motivoExcepcion: exc.motivo,
-      }));
-
-      turnosAfectados = turnosAfectados.concat(conMotivo);
-    }
-
-    return respuestaEstandar(
-      res,
-      200,
-      true,
-      'Turnos a reprogramar obtenidos exitosamente',
-      turnosAfectados
-    );
-  } catch (error: any) {
-    return respuestaEstandar(
-      res,
-      500,
-      false,
-      'Error al obtener los turnos a reprogramar',
-      error.message
-    );
-  }
-};
-
-export { 
-  getTurnos, 
-  getTurnoById, 
-  getTurnosDisponibles, 
-  getDisponibilidadMes, 
-  createTurno, 
-  updateTurno, 
-  deleteTurno, 
+export {
+  getTurnos,
+  getTurnoById,
+  getTurnosDisponibles,
+  getDisponibilidadMes,
+  createTurno,
+  updateTurno,
+  deleteTurno,
   marcarAtendido,
   getTurnosPendientesHistoricos,
   cancelarTurno,
-  getMisTurnos, 
+  getMisTurnos,
   getMiTurnoById,
 };

@@ -49,3 +49,30 @@ npm run build
 
 - `npm run dev`: inicia la aplicación en modo desarrollo con recarga automática.
 - `npm run build`: ejecuta el compilador de TypeScript.
+
+## Paginación de listados
+
+Los endpoints que listan registros aceptan `page` y `limit`. Si se omiten, se usa
+la página `1` con `10` registros por página; `limit` admite hasta `100`.
+Por ejemplo: `GET /api/v1/pacientes?page=2&limit=20`.
+
+La respuesta mantiene la colección en `data` y agrega metadatos:
+
+```json
+{
+  "ok": true,
+  "message": "Pacientes obtenidos exitosamente",
+  "data": [],
+  "pagination": {
+    "page": 2,
+    "limit": 20,
+    "total": 43,
+    "totalPages": 3,
+    "hasNextPage": true,
+    "hasPreviousPage": true
+  }
+}
+```
+
+Los valores inválidos de `page` o `limit` devuelven HTTP 400. Los endpoints de
+disponibilidad conservan todos los horarios y días del período consultado.

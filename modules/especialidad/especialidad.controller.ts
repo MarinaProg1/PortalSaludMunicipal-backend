@@ -2,9 +2,13 @@ import type { Request, Response } from "express";
 import Especialidad from './especialidad.models';
 import { respuestaEstandar } from '../../utils/respuestaEstandar';
 import type { ICrearEspecialidadDTO } from './dtos/especialidad.schema';
+import { errorParametrosPaginacion, obtenerParametrosPaginacion, respuestaPaginada } from '../../utils/paginacion';
 
 export const getEspecialidades = async (req: Request, res: Response) => {
   try {
+    const paginacion = obtenerParametrosPaginacion(req.query);
+    if (!paginacion) return respuestaEstandar(res, 400, false, errorParametrosPaginacion);
+
     const { nombre, activo } = req.query;
     const filtros: any = {};
 
@@ -17,8 +21,14 @@ export const getEspecialidades = async (req: Request, res: Response) => {
       filtros.activo = true; // por defecto solo activas
     }
 
-    const lista = await Especialidad.find(filtros).sort({ nombre: 1 });
-    return respuestaEstandar(res, 200, true, `Se encontraron ${lista.length} especialidades`, lista);
+    const [lista, total] = await Promise.all([
+      Especialidad.find(filtros).sort({ nombre: 1 }).skip(paginacion.skip).limit(paginacion.limit),
+      Especialidad.countDocuments(filtros),
+    ]);
+    return respuestaPaginada(
+      res, 200, `Se encontraron ${total} especialidades`, lista,
+      paginacion.page, paginacion.limit, total
+    );
   } catch (error: any) {
     return respuestaEstandar(res, 500, false, 'Error al listar', error.message);
   }

@@ -6,14 +6,24 @@
 import type { Request, Response, NextFunction } from "express";
 import { ObraSocial } from './obrasocial.models';
 import { respuestaEstandar } from '../../utils/respuestaEstandar';
+import { errorParametrosPaginacion, obtenerParametrosPaginacion, respuestaPaginada } from '../../utils/paginacion';
 
 // GET /api/v1/obrasociales // GET /api/v1/obrasociale
 export const listar = async (req: Request, res: Response, next: NextFunction) => {
     try {
+        const paginacion = obtenerParametrosPaginacion(req.query);
+        if (!paginacion) return respuestaEstandar(res, 400, false, errorParametrosPaginacion);
+
         const filtro = req.query.todas === 'true' ? {} : 
         { activo: true };
-                const obras = await ObraSocial.find(filtro).sort({nombre: 1});
-                return respuestaEstandar(res, 200, true, 'Listado de obras sociales', obras);
+        const [obras, total] = await Promise.all([
+            ObraSocial.find(filtro).sort({ nombre: 1 }).skip(paginacion.skip).limit(paginacion.limit),
+            ObraSocial.countDocuments(filtro),
+        ]);
+        return respuestaPaginada(
+            res, 200, 'Listado de obras sociales', obras,
+            paginacion.page, paginacion.limit, total
+        );
     } catch (error) {
         next(error);
     }

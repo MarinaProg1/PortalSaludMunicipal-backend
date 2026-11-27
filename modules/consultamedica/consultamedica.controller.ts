@@ -4,6 +4,7 @@ import { ConsultaMedica } from './consultamedica.models';
 import { Turno } from '../turno/turno.models';
 import { respuestaEstandar } from '../../utils/respuestaEstandar';
 import { obtenerMedicoId, pacientePerteneceAlMedico } from '../../utils/medicoScope';
+import { errorParametrosPaginacion, obtenerParametrosPaginacion, respuestaPaginada } from '../../utils/paginacion';
 
 const esObjectId = (valor: string): boolean => /^[0-9a-fA-F]{24}$/.test(valor);
 
@@ -17,6 +18,9 @@ const idDe = (valor: any): string => {
 // Acepta ?paciente= y ?turno= para filtrar. El medico solo ve las propias.
 export const listar = async (req: Request, res: Response, next: NextFunction) => {
     try {
+        const paginacion = obtenerParametrosPaginacion(req.query);
+        if (!paginacion) return respuestaEstandar(res, 400, false, errorParametrosPaginacion);
+
         const { paciente, turno } = req.query as { paciente?: string; turno?: string };
         const medicoId = obtenerMedicoId(req);
         const filtro: Record<string, any> = { activo: true };
@@ -39,12 +43,20 @@ export const listar = async (req: Request, res: Response, next: NextFunction) =>
             filtro.medico = new Types.ObjectId(medicoId);
         }
 
-        const consultas = await ConsultaMedica.find(filtro)
-            .populate('paciente', 'nombre apellido dni email')
-            .populate('medico', 'nombre apellido numeroMatricula')
-            .populate('turno')
-            .sort({ fecha: -1 });
-        return respuestaEstandar(res, 200, true, 'consultas medicas listadas', consultas);
+        const [consultas, total] = await Promise.all([
+            ConsultaMedica.find(filtro)
+                .populate('paciente', 'nombre apellido dni email')
+                .populate('medico', 'nombre apellido numeroMatricula')
+                .populate('turno')
+                .sort({ fecha: -1 })
+                .skip(paginacion.skip)
+                .limit(paginacion.limit),
+            ConsultaMedica.countDocuments(filtro),
+        ]);
+        return respuestaPaginada(
+            res, 200, 'consultas medicas listadas', consultas,
+            paginacion.page, paginacion.limit, total
+        );
     } catch (error) {
         next(error);
     }

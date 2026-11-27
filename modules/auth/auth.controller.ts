@@ -128,43 +128,30 @@ export const cambiarPasswordPrimerLogin = async (
 };
 
 
-export const obtenerPerfil = async (req: Request, res: Response, next: NextFunction) => {
+export const obtenerUsuarios = async (req: Request, res: Response, next: NextFunction) => {
     try {
-        const usuarioId = (req as RequestAutenticado).usuario?.id;
-        if (!usuarioId) return respuestaEstandar(res, 401, false, 'No autorizado');
+        const incluirInactivos = String(req.query.incluirInactivos || '').toLowerCase() === 'true';
+        const filtro = incluirInactivos ? {} : { activo: true };
 
-        const usuario = await Usuario.findById(usuarioId).select('email user rol debeCambiarPassword activo');
-        if (!usuario || !usuario.activo) return respuestaEstandar(res, 404, false, 'Usuario no encontrado');
+        const usuarios = await Usuario.find(filtro)
+            .select('email user rol debeCambiarPassword activo createdAt updatedAt')
+            .sort({ createdAt: -1 });
 
-        let nombre = usuario.user;
-        let apellido = '';
-        let especialidades: string[] = [];
-
-        if (usuario.rol === 'MEDICO') {
-            const medico = await Medico.findOne({ email: usuario.email })
-                .select('nombre apellido especialidades')
-                .populate('especialidades', 'nombre');
-            if (medico) {
-                nombre = medico.nombre;
-                apellido = medico.apellido;
-                especialidades = Array.isArray(medico.especialidades)
-                    ? medico.especialidades
-                        .map((e: any) => (e && typeof e === 'object' ? e.nombre : ''))
-                        .filter(Boolean)
-                    : [];
-            }
-        }
-
-        return respuestaEstandar(res, 200, true, 'Perfil obtenido', {
-            id: usuario._id,
-            email: usuario.email,
-            user: usuario.user,
-            rol: usuario.rol,
-            nombre,
-            apellido,
-            especialidades,
-            debeCambiarPassword: usuario.debeCambiarPassword,
+        const data = usuarios.map((u) => {
+            const doc = u as typeof u & { createdAt?: Date; updatedAt?: Date };
+            return {
+                id: u._id,
+                email: u.email,
+                user: u.user,
+                rol: u.rol,
+                debeCambiarPassword: u.debeCambiarPassword,
+                activo: u.activo,
+                createdAt: doc.createdAt,
+                updatedAt: doc.updatedAt,
+            };
         });
+
+        return respuestaEstandar(res, 200, true, 'Usuarios obtenidos', data);
     } catch (error) {
         next(error);
     }

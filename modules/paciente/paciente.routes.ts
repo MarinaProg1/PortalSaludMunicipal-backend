@@ -9,7 +9,7 @@ const router = Router();
 
 // El personal de salud puede leer la ficha; solo ADMIN y RECEPCIONISTA pueden modificarla.
 // El resolver limita al medico a sus propios pacientes.
-const puedeLeer = [autenticar, permitirRoles('ADMIN', 'RECEPCIONISTA', 'MEDICO'), resolverMedicoAutenticado];
+const puedeLeer = [autenticar, permitirRoles('ADMIN', 'RECEPCIONISTA', 'MEDICO', 'PACIENTE'), resolverMedicoAutenticado];
 const puedeAdministrar = [autenticar, permitirRoles('ADMIN', 'RECEPCIONISTA')];
 
 router.get('/me', autenticar, permitirRoles('PACIENTE'), getMiPerfil);
