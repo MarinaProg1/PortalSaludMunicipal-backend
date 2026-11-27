@@ -5,7 +5,8 @@
 // Se monta en app.ts con: app.use('/api/v1/auth', authRoutes)
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
-import { login, registro, cambiarPasswordPrimerLogin, obtenerPerfil } from './auth.controller';
+import { login, registro, cambiarPasswordPrimerLogin } from './auth.controller';
+import { obtenerPerfil } from './usuario.controller';
 import { validarSchema } from '../../middlewares/validarDatos.middleware';
 import { loginSchema, registroSchema, CambiarPasswordSchema } from './dtos/auth.schemas';
 import { autenticar, permitirRoles } from '../../middlewares/autenticar.middleware';
