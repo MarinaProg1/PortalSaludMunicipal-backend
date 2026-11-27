@@ -39,12 +39,7 @@ app.get('/healthz', (_req, res) => {
 });
 app.use(
     cors({
-        origin: (origin, callback) => {
-            if (!origin || origenesPermitidos.includes(origin)) {
-                return callback(null, true);
-            }
-            return callback(new Error('Origen no permitido por CORS'));
-        },
+        origin: true,
         credentials: true,
     })
 );
