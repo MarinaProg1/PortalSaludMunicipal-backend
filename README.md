@@ -57,32 +57,31 @@ npm run build
 
 ## Deploy en Render
 
-1. Subí los cambios a GitHub y, en Render, elegí **New > Web Service**.
-2. Conectá el repositorio `MarinaProg1/PortalSaludMunicipal-backend` y elegí
-   la rama que quieras desplegar. Como este repositorio tiene el backend en su
-   raíz, dejá **Root Directory** vacío.
-3. Configurá el servicio:
-   - **Language:** Node
-   - **Build Command:** `npm ci --include=dev && npm run build`
-   - **Start Command:** `npm start`
-4. En **Environment**, cargá estas variables:
-   - `DATABASE_URL_ATLAS`: URI de conexión a MongoDB Atlas.
-   - `JWT_SECRET`: secreto aleatorio de al menos 32 caracteres. No reutilices
-     el valor de ejemplo ni lo subas al repositorio.
-   - `FRONTEND_URL`: URL de origen del frontend desplegado, sin una ruta final.
-   - `ENTORNO`: `Production` (opcional, solo se usa en el mensaje de inicio).
-   - `GROQ_URL`, `GROQ_MODEL` y `GROQ_API_KEY`: solo si vas a habilitar la
-     funcionalidad de asistencia con IA.
+Hay dos opciones. La recomendada es crear el servicio desde el Blueprint incluido:
 
-   Render asigna `PORT` automáticamente; no hace falta definirlo.
-5. En MongoDB Atlas, agregá a **Network Access** las direcciones de salida
+1. Subí los cambios a GitHub y, en Render, elegí **New > Blueprint**.
+2. Conectá `MarinaProg1/PortalSaludMunicipal-backend` y seleccioná la rama
+   que quieras desplegar. Render leerá `render.yaml` desde la raíz.
+3. Antes de crear el servicio, completá las variables que Render solicita:
+   - `DATABASE_URL_ATLAS`: URI de conexión a MongoDB Atlas.
+   - `FRONTEND_URL`: URL de origen del frontend desplegado, sin una ruta final.
+   El Blueprint genera `JWT_SECRET` automáticamente; no lo reemplaces por el
+   valor de ejemplo ni lo subas al repositorio. `GROQ_URL`, `GROQ_MODEL` y
+   `GROQ_API_KEY` son opcionales y solo hacen falta para la asistencia con IA.
+4. En MongoDB Atlas, agregá a **Network Access** las direcciones de salida
    permitidas para Render. Para pruebas se puede permitir `0.0.0.0/0`, pero
    restringí el acceso cuando tengas disponibles las IPs de salida del servicio.
    Verificá también que el usuario de base de datos tenga acceso a la base
    indicada en la URI.
-6. Creá el servicio y esperá a que termine el build y el deploy. Render te dará
-   una URL `https://...onrender.com`; probá una ruta de la API, por ejemplo
+5. Creá el servicio y esperá a que termine el build y el deploy. Render te dará
+   una URL `https://...onrender.com`; comprobá que `GET /healthz` responda
+   `{"status":"ok"}` y probá una ruta de la API, por ejemplo
    `GET /api/v1/turnos` (requiere autenticación).
+
+También podés elegir **New > Web Service** y configurar manualmente **Build
+Command** como `npm ci --include=dev && npm run build` y **Start Command** como
+`npm start`. Render asigna `PORT` automáticamente. El plan configurado en el
+Blueprint es Free; podés cambiarlo desde Render según tus necesidades.
 
 Los siguientes pushes a la rama conectada disparan nuevos deploys. Si el
 frontend está en otro dominio, asegurate de actualizar `FRONTEND_URL` en Render

@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: portal-salud-municipal-api
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: ENTORNO
+        value: Production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL_ATLAS
+        sync: false
+      - key: FRONTEND_URL
+        sync: false

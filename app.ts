@@ -34,6 +34,9 @@ const origenesPermitidos = [FRONTEND_URL, 'http://localhost:5173', 'http://127.0
 
 app.use(helmet());
 app.disable('x-powered-by');
+app.get('/healthz', (_req, res) => {
+    res.status(200).json({ status: 'ok' });
+});
 app.use(
     cors({
         origin: (origin, callback) => {
